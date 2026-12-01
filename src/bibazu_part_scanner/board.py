@@ -71,7 +71,10 @@ class BoardSpec:
 
 DEFAULT_BOARD = BoardSpec()
 MIN_POSE_CORNERS = 8
+MIN_POSE_HULL_FRACTION = 0.01
 MAX_POSE_RMS_PX = 1.5
+AMBIGUOUS_POSE_RMS_GAP_PX = 0.2
+AMBIGUOUS_POSE_NORMAL_DEGREES = 3.0
 
 
 @dataclass(frozen=True)
@@ -136,16 +139,20 @@ class BoardDetector:
         object_points = self._object_points_mm[corner_ids]
         observations = (corner_ids, image_points, object_points, marker_count, sharpness)
 
-        if len(corner_ids) < MIN_POSE_CORNERS or self.board.checkCharucoCornersCollinear(corner_ids):
+        if (
+            len(corner_ids) < MIN_POSE_CORNERS
+            or self.board.checkCharucoCornersCollinear(corner_ids)
+            or cv2.contourArea(cv2.convexHull(image_points)) < MIN_POSE_HULL_FRACTION * width * height
+        ):
             return Detection(*observations, status="insufficient_corners")
         if camera_matrix is None:
             return Detection(*observations, status="uncalibrated")
 
         transform, rms = _estimate_pose(object_points, image_points, camera_matrix, dist_coeffs)
-        if transform is None:
-            return Detection(*observations, status="invalid_pose")
-        if rms > MAX_POSE_RMS_PX:
+        if rms is not None and rms > MAX_POSE_RMS_PX:
             return Detection(*observations, rms, status="poor_reprojection")
+        if transform is None:
+            return Detection(*observations, rms, status="invalid_pose")
         return Detection(*observations, rms, transform, "ok")
 
 
@@ -154,33 +161,49 @@ def _estimate_pose(
     image_points: np.ndarray,
     camera_matrix: np.ndarray,
     dist_coeffs: np.ndarray | None,
-) -> tuple[np.ndarray | None, float]:
+) -> tuple[np.ndarray | None, float | None]:
+    # A nearly affine projection of the plane can admit two distinct front-facing poses.
     try:
-        success, rvec, tvec = cv2.solvePnP(
-            object_points, image_points, camera_matrix, dist_coeffs, flags=cv2.SOLVEPNP_ITERATIVE
+        _, rotations, translations, _ = cv2.solvePnPGeneric(
+            object_points, image_points, camera_matrix, dist_coeffs, flags=cv2.SOLVEPNP_IPPE
         )
     except cv2.error:
-        return None, float("inf")
-    if not success:
-        return None, float("inf")
+        return None, None
 
-    rotation, _ = cv2.Rodrigues(rvec)
-    translation = tvec.reshape(3)
-    points_in_camera = object_points @ rotation.T + translation
-    camera_origin_in_board = -rotation.T @ translation
-    if (
-        not np.isfinite(points_in_camera).all()
-        or np.any(points_in_camera[:, 2] <= 0)
-        or camera_origin_in_board[2] >= 0
-    ):
-        return None, float("inf")
+    candidates = []
+    for rvec, tvec in zip(rotations, translations, strict=True):
+        if not (np.isfinite(rvec).all() and np.isfinite(tvec).all()):
+            continue
+        rvec, tvec = cv2.solvePnPRefineLM(object_points, image_points, camera_matrix, dist_coeffs, rvec, tvec)
+        rotation, _ = cv2.Rodrigues(rvec)
+        translation = tvec.reshape(3)
+        depths = object_points @ rotation[2] + translation[2]
+        camera_z_in_board = -rotation[:, 2] @ translation
+        if not np.isfinite(depths).all() or np.any(depths <= 0) or camera_z_in_board >= 0:
+            continue
 
-    projected, _ = cv2.projectPoints(object_points, rvec, tvec, camera_matrix, dist_coeffs)
-    errors = projected.reshape(-1, 2) - image_points
-    rms = float(np.sqrt(np.mean(np.sum(errors**2, axis=1))))
-    transform = np.eye(4, dtype=np.float64)
-    transform[:3, :3] = rotation
-    transform[:3, 3] = translation
+        projected, _ = cv2.projectPoints(object_points, rvec, tvec, camera_matrix, dist_coeffs)
+        errors = projected.reshape(-1, 2) - image_points
+        rms = float(np.sqrt(np.mean(np.sum(errors**2, axis=1))))
+        if np.isfinite(rms):
+            transform = np.eye(4, dtype=np.float64)
+            transform[:3, :3] = rotation
+            transform[:3, 3] = translation
+            candidates.append((rms, transform))
+
+    if not candidates:
+        return None, None
+    candidates.sort(key=lambda candidate: candidate[0])
+    rms, transform = candidates[0]
+    normal_similarity_limit = np.cos(np.deg2rad(AMBIGUOUS_POSE_NORMAL_DEGREES))
+    for alternative_rms, alternative_transform in candidates[1:]:
+        normal_similarity = transform[:3, 2] @ alternative_transform[:3, 2]
+        if (
+            alternative_rms <= MAX_POSE_RMS_PX
+            and alternative_rms - rms < AMBIGUOUS_POSE_RMS_GAP_PX
+            and normal_similarity < normal_similarity_limit
+        ):
+            return None, rms
     return transform, rms
 
 

@@ -11,7 +11,7 @@ from typing import Callable
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QRectF, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QLineF, QRectF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -37,17 +37,19 @@ from PySide6.QtWidgets import (
 )
 
 from .board import BoardDetector, Detection, draw_overlay
-from .calibration import Calibration, CalibrationObservation, calibrate, load_calibration
+from .calibration import MIN_CALIBRATION_VIEWS, Calibration, CalibrationObservation, calibrate, load_calibration
 from .camera import IdsSource, ReplaySource, discover_ids_devices
 from .session import Session
 
 
-MIN_CALIBRATION_VIEWS = 15
 LIVE_MAX_AGE_S = 1.2
+STREAM_TIMEOUT_S = 6.0
 POSE_LABELS = {
     "no_board": "Board nicht erkannt",
     "insufficient_corners": "Zu wenige verteilte Board-Ecken",
     "uncalibrated": "Kamerapose fehlt · Kalibrierung erforderlich",
+    "no_calibration": "Ohne Kalibrierung gespeichert",
+    "calibration_mismatch": "Kalibrierung passt nicht zur Bildquelle",
     "invalid_pose": "Kamerapose nicht eindeutig bestimmbar",
     "poor_reprojection": "Kamerapose mit großem Reprojektionsfehler",
     "ok": "Kamerapose gültig",
@@ -78,7 +80,7 @@ def _frame_quality(bgr: np.ndarray, focus: tuple[float, float]) -> dict:
     x, y = round((width - 1) * focus[0]), round((height - 1) * focus[1])
     crop = bgr[max(0, y - radius):y + radius + 1, max(0, x - radius):x + radius + 1]
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-    pixels = bgr[::8, ::8]
+    pixels = crop[::2, ::2]
     highlights = float(np.mean(np.any(pixels >= 254, axis=-1)) * 100)
     shadows = float(np.mean(np.all(pixels <= 3, axis=-1)) * 100)
     warnings = []
@@ -101,6 +103,7 @@ class CaptureThread(QThread):
     opened = Signal(object)
     error = Signal(str)
     setting_error = Signal(str)
+    settings_applied = Signal()
 
     def __init__(self, source, calibration: Calibration | None, replay: bool, parent=None):
         super().__init__(parent)
@@ -154,6 +157,8 @@ class CaptureThread(QThread):
                 self.source.auto_white_balance()
         except (RuntimeError, ValueError, TimeoutError) as error:
             self.setting_error.emit(str(error))
+        else:
+            self.settings_applied.emit()
 
     def run(self) -> None:
         try:
@@ -161,6 +166,7 @@ class CaptureThread(QThread):
             self.opened.emit(info)
             detector = BoardDetector()
             previous_revision = -1
+            last_read_at = time.monotonic()
             while not self.isInterruptionRequested():
                 with self._lock:
                     revision = self._revision
@@ -177,12 +183,16 @@ class CaptureThread(QThread):
                     self.source.seek(offset)
                 if settings:
                     self._apply_settings(settings)
+                    last_read_at = time.monotonic()
                 try:
                     frame = self.source.read(timeout_ms=300)
                 except TimeoutError:
+                    if time.monotonic() - last_read_at >= STREAM_TIMEOUT_S:
+                        raise RuntimeError("Keine Kamerabilder empfangen. USB-Verbindung prüfen und erneut verbinden.") from None
                     self.msleep(25)
                     continue
                 read_at = time.monotonic()
+                last_read_at = read_at
                 image_size = (frame.bgr.shape[1], frame.bgr.shape[0])
                 compatible = None
                 if calibration is not None:
@@ -235,6 +245,7 @@ class ImageView(QWidget):
         self.placeholder = placeholder
         self.focus = (0.5, 0.5)
         self.native_zoom = False
+        self._show_focus = False
         self._image = QImage()
         self._image_rect = QRectF()
         self._source_rect = QRectF()
@@ -276,6 +287,13 @@ class ImageView(QWidget):
         )
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, not self.native_zoom)
         painter.drawImage(self._image_rect, self._image, self._source_rect)
+        if self._show_focus or self.native_zoom:
+            x = self._image_rect.left() + (width * self.focus[0] - left) * scale
+            y = self._image_rect.top() + (height * self.focus[1] - top) * scale
+            painter.setPen(QColor("#60F2D7"))
+            for line in ((x - 10, y, x - 4, y), (x + 4, y, x + 10, y),
+                         (x, y - 10, x, y - 4), (x, y + 4, x, y + 10)):
+                painter.drawLine(QLineF(*line))
 
     def mousePressEvent(self, event) -> None:
         point = event.position()
@@ -286,6 +304,7 @@ class ImageView(QWidget):
         x = source.left() + (point.x() - rect.left()) * source.width() / rect.width()
         y = source.top() + (point.y() - rect.top()) * source.height() / rect.height()
         self.focus = (x / self._image.width(), y / self._image.height())
+        self._show_focus = True
         self.focus_changed.emit(self.focus)
         self.update()
 
@@ -320,6 +339,7 @@ class ScannerWindow(QMainWindow):
         self.closing = False
         self._reader_ready = False
         self._reader_reported_error = False
+        self._replay_count: int | None = None
         self._capture_keys: dict[str, tuple] = {}
         self._build_ui()
         self.timer = QTimer(self)
@@ -374,6 +394,8 @@ class ScannerWindow(QMainWindow):
         live_layout.addLayout(view_controls)
         self.quality = QLabel("Noch kein Bild")
         self.quality.setWordWrap(True)
+        self.quality.setTextFormat(Qt.TextFormat.PlainText)
+        self.quality.setMinimumHeight(self.quality.fontMetrics().lineSpacing() * 3 + 10)
         self.quality.setObjectName("quality")
         live_layout.addWidget(self.quality)
         self.settings_box = QGroupBox("Kameraeinstellungen")
@@ -382,13 +404,16 @@ class ScannerWindow(QMainWindow):
         self.exposure.setRange(1, 1_000_000)
         self.exposure.setDecimals(0)
         self.exposure.setSuffix(" µs")
+        self.exposure.setToolTip("Belichtungszeit in Mikrosekunden")
         self.gain = QDoubleSpinBox()
         self.gain.setRange(0, 100)
         self.gain.setDecimals(2)
         settings.addLayout(_row(QLabel("Belichtung"), self.exposure, QLabel("Gain"), self.gain))
         settings.addWidget(_button("Übernehmen", self._apply_camera_controls))
-        settings.addWidget(_button("Auto-Belichtung", lambda: self._camera_settings(exposure=None)))
-        settings.addWidget(_button("Weißabgleich", lambda: self._camera_settings(white_balance=True)))
+        self.auto_exposure_button = _button("Auto-Belichtung", lambda: self._camera_settings(exposure=None))
+        self.white_balance_button = _button("Weißabgleich", lambda: self._camera_settings(white_balance=True))
+        settings.addWidget(self.auto_exposure_button)
+        settings.addWidget(self.white_balance_button)
         live_layout.addWidget(self.settings_box)
         splitter.addWidget(live_panel)
 
@@ -401,6 +426,7 @@ class ScannerWindow(QMainWindow):
         side_layout.addLayout(_row(self.new_session_button, self.open_session_button))
         self.session_label = QLabel("Keine Sitzung geöffnet")
         self.session_label.setWordWrap(True)
+        self.session_label.setTextFormat(Qt.TextFormat.PlainText)
         self.session_label.setObjectName("session")
         side_layout.addWidget(self.session_label)
         self.tabs = QTabWidget()
@@ -413,7 +439,6 @@ class ScannerWindow(QMainWindow):
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([825, 385])
         self._reviewing = False
-        self._review_image: np.ndarray | None = None
         self.capture_shortcut = QShortcut(QKeySequence("Ctrl+Return"), self)
         self.capture_shortcut.activated.connect(self._capture_shortcut)
         self.statusBar().showMessage("Bereit")
@@ -538,7 +563,7 @@ class ScannerWindow(QMainWindow):
             self._refresh_cameras()
             return
         source = ReplaySource(self.replay_directory) if replay else IdsSource(self.camera_list.currentData())
-        reader = CaptureThread(source, self.calibration, replay, self)
+        reader = CaptureThread(source, self._preview_calibration, replay, self)
         self.reader = reader
         reader.set_focus(self.view.focus)
         self._reader_ready = False
@@ -547,6 +572,7 @@ class ScannerWindow(QMainWindow):
         reader.opened.connect(self._source_opened)
         reader.error.connect(self._source_error)
         reader.setting_error.connect(lambda message: self._notify(f"Kameraeinstellung · {message}", error=True))
+        reader.settings_applied.connect(lambda: self._notify("Kameraeinstellungen aktualisiert"))
         reader.finished.connect(self._source_closed)
         reader.start()
         self._update_controls()
@@ -556,6 +582,9 @@ class ScannerWindow(QMainWindow):
         if self.reader is None or self.reader.isInterruptionRequested():
             return
         self._reader_ready = True
+        self._replay_count = info.get("image_count")
+        self.auto_exposure_button.setEnabled(info.get("auto_exposure_available", False))
+        self.white_balance_button.setEnabled(info.get("auto_white_balance_available", False))
         for spin, bounds_key, value_key in (
             (self.exposure, "exposure_bounds_us", "exposure_us"),
             (self.gain, "gain_bounds", "gain"),
@@ -626,9 +655,6 @@ class ScannerWindow(QMainWindow):
 
     def _show_current_image(self) -> None:
         if self._reviewing:
-            self.view.show_bgr(self._review_image)
-            self.pause_review.show()
-            self.quality.setText("Gespeichertes Originalbild")
             return
         self.pause_review.hide()
         frame = self.current_frame
@@ -638,16 +664,21 @@ class ScannerWindow(QMainWindow):
             return
         detection = frame.detection
         pose = POSE_LABELS.get(detection.status, detection.status)
-        if frame.calibration_compatible is False:
+        if detection.status == "uncalibrated" and self.tabs.currentIndex() == 1:
+            pose = "Board erkannt · Kalibriermodus"
+        elif frame.calibration_compatible is False:
             pose = "Kalibrierung passt nicht zu Kamera oder Bildgröße"
         rms = detection.reprojection_error_px
         if rms is not None:
             pose = f"{pose} ({rms:.2f} px)"
         height, width = frame.bgr.shape[:2]
         quality = frame.quality
+        replay_position = ""
+        if self._replay_count is not None:
+            replay_position = f"{frame.metadata['source_file']} ({frame.metadata['frame_id']}/{self._replay_count}) · "
         self.quality.setText(
-            f"{width} × {height} px · {detection.marker_count} Marker · {detection.num_corners} Ecken · {pose}\n"
-            f"Fokusschärfe {quality['focus_sharpness']:.0f} · "
+            f"{replay_position}{width} × {height} px · {detection.marker_count} Marker · {detection.num_corners} Ecken · {pose}\n"
+            f"Fokusbereich · Schärfe {quality['focus_sharpness']:.0f} · "
             f"Lichter am Limit {quality['clipped_highlights_pct']:.1f} % · "
             f"Schatten am Limit {quality['clipped_shadows_pct']:.1f} %"
         )
@@ -736,7 +767,7 @@ class ScannerWindow(QMainWindow):
         if session is None or frame is None or group_id is None or not self._fresh_frame() or self._reviewing:
             return
         if self._capture_keys.get(group_id) == frame.key:
-            self._notify("Dieses Bild ist in der Bauteillage bereits gespeichert.")
+            self._notify("Das angezeigte Bild wurde gerade gespeichert.")
             return
 
         def saved(record: dict) -> None:
@@ -766,14 +797,16 @@ class ScannerWindow(QMainWindow):
             return image
 
         def show(image: np.ndarray) -> None:
-            self._review_image = image
             self._reviewing = True
-            self._show_current_image()
+            self.view.show_bgr(image)
+            self.pause_review.show()
+            self.quality.setText("Gespeichertes Originalbild")
 
         self._run_job(read_image, show, "Aufnahme konnte nicht geöffnet werden")
 
     def _back_to_live(self) -> None:
-        self._review_image = None
+        if self.reader and self._reviewing:
+            self.reader.set_focus(self.view.focus)
         self._reviewing = False
         self._show_current_image()
         self._update_controls()
@@ -789,10 +822,7 @@ class ScannerWindow(QMainWindow):
 
     def _set_active_calibration(self, calibration: Calibration | None) -> None:
         self.calibration = calibration
-        if self.reader:
-            self.reader.set_calibration(calibration)
-        self.current_frame = None
-        self._show_current_image()
+        self._refresh_preview_calibration()
         if calibration is None:
             self.calibration_label.setText("Keine Kalibrierung aktiv")
         else:
@@ -885,8 +915,19 @@ class ScannerWindow(QMainWindow):
                                             else f"{count} Aufnahmen · Mindestzahl erreicht")
 
     def _tab_changed(self) -> None:
-        if isset := hasattr(self, "_reviewing"):
+        if hasattr(self, "_reviewing"):
+            self._refresh_preview_calibration()
             self._back_to_live()
+
+    @property
+    def _preview_calibration(self) -> Calibration | None:
+        return self.calibration if self.tabs.currentIndex() == 0 else None
+
+    def _refresh_preview_calibration(self) -> None:
+        if self.reader:
+            self.reader.set_calibration(self._preview_calibration)
+        self.current_frame = None
+        self._show_current_image()
 
     def _capture_shortcut(self) -> None:
         button = self.capture_button if self.tabs.currentIndex() == 0 else self.calibration_capture
