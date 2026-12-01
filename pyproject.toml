@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bibazu-part-scanner"
+version = "0.1.0"
+description = "Metric ChArUco target and IDS image acquisition for BiBaZu parts"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "opencv-contrib-python-headless>=4.8,<5",
+    "PySide6>=6.5",
+    "PyYAML",
+]
+
+[project.optional-dependencies]
+target = ["pycairo"]
+test = ["pytest"]
+
+[project.scripts]
+bibazu-part-scanner = "bibazu_part_scanner.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
